@@ -129,34 +129,8 @@ static bool readSummary(JsonObjectConst root, DaySummary& out, int64_t& day) {
                (out.cost.known ? out.cost.value == 0 : out.status == Status::Partial);
     return out.cost.known != (out.unpriced == out.records);
 }
-bool parse(const char* bytes, size_t size, Snapshot& out, ArduinoJson::Allocator* allocator) {
-    if (!size || size > FrameLimit || !utf8(bytes, size)) return false;
-    Reader reader{bytes, size};
-    JsonDocument doc;
-    if (allocator) doc = JsonDocument(allocator);
-    if (deserializeJson(doc, reader, DeserializationOption::NestingLimit(8))) return false;
-    while (reader.pos < size) {
-        char c = bytes[reader.pos++];
-        if (c != ' ' && c != '\t' && c != '\r') return false;
-    }
-    if (!doc.is<JsonObject>() || !doc["v"].is<unsigned>() || doc["v"].as<unsigned>() != 1) return false;
-    JsonObjectConst root = doc.as<JsonObjectConst>();
-    new (&out) Snapshot{}; // construct in PSRAM, never a snapshot-sized stack temporary
-    uint64_t version;
-    int64_t day;
-    if (!integer(root["v"], version) || version != 1 || !integer(root["epoch"], out.epoch) || out.epoch == 0 ||
-        !integer(root["day_end"], out.dayEnd) || out.dayEnd <= out.epoch || out.dayEnd - out.epoch > 27*3600 ||
-        !root["utc_offset"].is<int>() || !readSummary(root, out, day)) return false;
-    out.offset = root["utc_offset"].as<int>();
-    if (out.offset < -840 || out.offset > 840) return false;
-    int64_t local = static_cast<int64_t>(out.epoch) + out.offset * 60;
-    int64_t localDay = local >= 0 ? local / 86400 : (local - 86399) / 86400;
-    if (day != localDay) return false;
-    if (root.containsKey("yesterday")) {
-        int64_t previousDay;
-        if (!root["yesterday"].is<JsonObjectConst>() ||
-            !readSummary(root["yesterday"].as<JsonObjectConst>(), out.yesterday, previousDay) || previousDay != day-1) return false;
-    }
+static bool readModels(JsonObjectConst root, DaySummary& out, bool required) {
+    if (!root.containsKey("models")) return !required;
     if (!root["models"].is<JsonArrayConst>()) return false;
     JsonArrayConst rows = root["models"].as<JsonArrayConst>();
     if (rows.size() > PairLimit) return false;
@@ -185,6 +159,38 @@ bool parse(const char* bytes, size_t size, Snapshot& out, ArduinoJson::Allocator
     if (!out.count && (out.input || out.output || out.cacheRead || out.cacheWrite)) return false;
     std::sort(out.rows, out.rows + out.count, before);
     return true;
+}
+bool parse(const char* bytes, size_t size, Snapshot& out, ArduinoJson::Allocator* allocator) {
+    if (!size || size > FrameLimit || !utf8(bytes, size)) return false;
+    Reader reader{bytes, size};
+    JsonDocument doc;
+    if (allocator) doc = JsonDocument(allocator);
+    if (deserializeJson(doc, reader, DeserializationOption::NestingLimit(8))) return false;
+    while (reader.pos < size) {
+        char c = bytes[reader.pos++];
+        if (c != ' ' && c != '\t' && c != '\r') return false;
+    }
+    if (!doc.is<JsonObject>() || !doc["v"].is<unsigned>() || doc["v"].as<unsigned>() != 1) return false;
+    JsonObjectConst root = doc.as<JsonObjectConst>();
+    new (&out) Snapshot{}; // construct in PSRAM, never a snapshot-sized stack temporary
+    uint64_t version;
+    int64_t day;
+    if (!integer(root["v"], version) || version != 1 || !integer(root["epoch"], out.epoch) || out.epoch == 0 ||
+        !integer(root["day_end"], out.dayEnd) || out.dayEnd <= out.epoch || out.dayEnd - out.epoch > 27*3600 ||
+        !root["utc_offset"].is<int>() || !readSummary(root, out, day)) return false;
+    out.offset = root["utc_offset"].as<int>();
+    if (out.offset < -840 || out.offset > 840) return false;
+    int64_t local = static_cast<int64_t>(out.epoch) + out.offset * 60;
+    int64_t localDay = local >= 0 ? local / 86400 : (local - 86399) / 86400;
+    if (day != localDay) return false;
+    if (root.containsKey("yesterday")) {
+        int64_t previousDay;
+        if (!root["yesterday"].is<JsonObjectConst>()) return false;
+        JsonObjectConst prior = root["yesterday"].as<JsonObjectConst>();
+        if (!readSummary(prior, out.yesterday, previousDay) || previousDay != day - 1 ||
+            !readModels(prior, out.yesterday, false)) return false;
+    }
+    return readModels(root, out, true);
 }
 void money(Cost cost, char* out, size_t size) {
     if (!cost.known) snprintf(out, size, "--");
@@ -221,14 +227,16 @@ void identity(const char* original, size_t columns, char* out, size_t size) {
 }
 size_t pages(size_t pairs) { return (pairs + 1)/2; }
 size_t nextPage(size_t page, size_t pairs) { return std::min(page + 1, pages(pairs)); }
-size_t prevPage(size_t page) { return page > 1 ? page - 1 : page; }
+size_t prevPage(size_t page) { return page ? page - 1 : 0; }
 Swipe swipe(int dx, int dy, View view) {
     if (std::abs(dx) >= SwipeThreshold && std::abs(dx) > std::abs(dy)*3/2) {
-        if (view == View::Today) return dx < 0 ? Swipe::Models : Swipe::Yesterday;
-        if ((dx < 0 && view == View::Yesterday) || (dx > 0 && view == View::Details)) return Swipe::Home;
+        if (view == View::Today && dx > 0) return Swipe::Yesterday;
+        if (view == View::Yesterday && dx < 0) return Swipe::Home;
     }
-    if (view == View::Details && std::abs(dy) >= SwipeThreshold && std::abs(dy) > std::abs(dx)*3/2)
-        return dy < 0 ? Swipe::Next : Swipe::Prev;
+    if (std::abs(dy) >= SwipeThreshold && std::abs(dy) > std::abs(dx)*3/2) {
+        if (view == View::Details) return dy < 0 ? Swipe::Next : Swipe::Prev;
+        if (dy < 0) return Swipe::Models;
+    }
     return Swipe::None;
 }
 Swipe TouchGesture::update(bool pressed, int x, int y, View view) {

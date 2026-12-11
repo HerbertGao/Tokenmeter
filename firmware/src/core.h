@@ -20,13 +20,13 @@ struct DaySummary {
     Cost cost;
     uint64_t tokens = 0, input = 0, output = 0, cacheRead = 0, cacheWrite = 0;
     uint64_t records = 0, unpriced = 0;
+    size_t count = 0;
+    Row rows[PairLimit];
 };
 struct Snapshot : DaySummary {
     uint64_t epoch = 0, dayEnd = 0;
     int offset = 0;
     DaySummary yesterday;
-    size_t count = 0;
-    Row rows[PairLimit];
 };
 // Caller owns FrameLimit+1 bytes. Access under the transport mutex on device.
 struct Framer {
