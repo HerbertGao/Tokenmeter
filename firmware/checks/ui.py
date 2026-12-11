@@ -47,6 +47,14 @@ def fixture():
             'date': '2026-10-16', 'issues': 0, 'status': 'ok',
             'totals': {'cost': 1.24, 'tokens': 2400000, 'input': 180000, 'output': 20000,
                        'cache_read': 2200000, 'cache_write': 0, 'records': 27, 'unpriced': 0},
+            'models': [
+                {'provider': p, 'model': m, 'cost': c, 'tokens': t, 'records': r, 'unpriced': 0}
+                for p, m, c, t, r in [
+                    ('openai-codex', 'gpt-5.4', 0.68, 1300000, 14),
+                    ('qoder', 'qoder-coder', 0.36, 700000, 8),
+                    ('google', 'gemini-2.5-pro', 0.20, 400000, 5),
+                ]
+            ],
         },
     }
 

@@ -13,9 +13,19 @@ static const meter::Snapshot* snapshot;
 static uint64_t elapsed;
 static bool connected;
 static size_t page = 0;
-static meter::View view = meter::View::Today;
+static bool yesterdayView = false;
 static meter::Swipe pending = meter::Swipe::None;
 static meter::TouchGesture gesture;
+static meter::View currentView() {
+    return page ? meter::View::Details : yesterdayView ? meter::View::Yesterday : meter::View::Today;
+}
+static const meter::DaySummary* activeDay(bool yesterday) {
+    if (!snapshot) return nullptr;
+    return yesterday ? (snapshot->yesterday.date[0] ? &snapshot->yesterday : nullptr) : snapshot;
+}
+static bool dayHasModels(const meter::DaySummary* s) {
+    return s && s->status != meter::Status::Unavailable && s->count > 0;
+}
 static lv_obj_t *dateLabel, *home, *details, *period, *amount, *currency, *age, *tokens, *records;
 static lv_obj_t *numbers[3], *modelsButton, *detailTitle, *detailState, *dayTotal, *dayCaption, *pairCount, *pageCount;
 static lv_obj_t *providers[2], *models[2], *costs[2], *rowTokens[2], *rowRecords[2];
@@ -54,37 +64,38 @@ static void disabled(lv_obj_t* obj, bool disable) {
 }
 static void refresh();
 static void navigate(meter::Swipe action) {
-    auto oldView=view;
+    bool oldYesterday=yesterdayView;
     size_t oldPage=page;
-    if (action==meter::Swipe::Home) { view=meter::View::Today; page=0; }
-    else if (action==meter::Swipe::Yesterday) { view=meter::View::Yesterday; page=0; }
+    if (action==meter::Swipe::Home) { yesterdayView=false; page=0; }
+    else if (action==meter::Swipe::Yesterday) { yesterdayView=true; page=0; }
     else if (action==meter::Swipe::Models) {
-        if (snapshot && snapshot->status!=meter::Status::Unavailable && snapshot->count) {
-            view=meter::View::Details; page=1;
-        }
-    } else if (view==meter::View::Details && action==meter::Swipe::Next)
-        page=meter::nextPage(page,snapshot?snapshot->count:0);
-    else if (view==meter::View::Details && action==meter::Swipe::Prev)
+        if (dayHasModels(activeDay(yesterdayView))) page=1;
+    } else if (page && action==meter::Swipe::Next) {
+        const auto* s=activeDay(yesterdayView);
+        page=meter::nextPage(page,s?s->count:0);
+    } else if (page && action==meter::Swipe::Prev)
         page=meter::prevPage(page);
     refresh();
-    if (view!=oldView || page!=oldPage) {
+    if (yesterdayView!=oldYesterday || page!=oldPage) {
         // Reset interrupted native fades; background data refreshes never start one.
         for (auto* object : {home,details}) {
             lv_anim_delete(object,nullptr);
             lv_obj_remove_local_style_prop(object,LV_STYLE_OPA,0);
         }
-        lv_obj_fade_in(view==meter::View::Details?details:home,120,0);
+        lv_obj_fade_in(page?details:home,120,0);
     }
 }
 static void click(lv_event_t* e) {
     // Release callbacks precede uiTouch; inspect the final point before accepting a tap.
     auto* input=lv_event_get_indev(e);
     if (!input || pressTarget!=lv_event_get_target(e)) return;
+    if (lv_obj_has_state(pressTarget,LV_STATE_DISABLED) || lv_obj_has_flag(pressTarget,LV_OBJ_FLAG_HIDDEN) ||
+        (pressTarget==prevButton && page<=1)) return;
     lv_point_t point;
     lv_indev_get_point(input,&point);
     if (!gesture.tapAllowed(point.x,point.y)) return;
     auto action=static_cast<meter::Swipe>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
-    if (view==meter::View::Yesterday && pressTarget==modelsButton) action=meter::Swipe::Home;
+    if (yesterdayView && pressTarget==homeButton) action=meter::Swipe::Yesterday;
     navigate(action);
 }
 static lv_obj_t* button(lv_obj_t* parent, int x, int y, int w, const char* text, meter::Swipe action, bool dark=false) {
@@ -154,7 +165,7 @@ void uiBegin() {
     }
     box(home,32,341,416,1,0x3a3a3a);
     records=label(home,31,357,295,&font_16,Gray,"-- records");
-    modelsButton=button(home,328,345,120,"MODELS >",meter::Swipe::Models,true);
+    modelsButton=button(home,328,345,120,"MODELS ^",meter::Swipe::Models,true);
 
     detailTitle=label(details,31,14,240,&font_20,White,"TODAY MODELS");
     detailState=label(details,31,45,246,&font_16,Gray,"provider/model");
@@ -179,20 +190,20 @@ void uiBegin() {
 }
 static void refresh() {
     const auto* data=snapshot;
-    bool todayUsable=data && data->status!=meter::Status::Unavailable;
-    if (view==meter::View::Details) {
-        if (data) page=std::min(page,meter::pages(data->count));
-        if (!todayUsable || !page) { view=meter::View::Today; page=0; }
-    }
-    bool yesterday=view==meter::View::Yesterday;
-    const meter::DaySummary* s=data;
-    if (yesterday) s=data && data->yesterday.date[0]?&data->yesterday:nullptr;
+    bool yesterday=yesterdayView;
+    const meter::DaySummary* s=activeDay(yesterday);
     bool usable=s && s->status!=meter::Status::Unavailable;
+    if (page) {
+        size_t beforePage=page;
+        if (s) page=std::min(page,meter::pages(s->count));
+        if (!usable || !page) page=0;
+        if (page!=beforePage) pressTarget=nullptr;
+    }
     bool noRecords=usable && s->status==meter::Status::Partial && !s->records && !s->cost.known;
     bool showCounts=usable && !noRecords;
     bool old=data && meter::oldDay(*data,elapsed);
     bool stale=data && meter::stale(*data,elapsed);
-    hidden(home,view==meter::View::Details); hidden(details,view!=meter::View::Details);
+    hidden(home,page!=0); hidden(details,page==0);
     char text[96], value[40];
     // Always retain the source date; never relabel an old day TODAY.
     setText(dateLabel,s?s->date:"--");
@@ -225,9 +236,8 @@ static void refresh() {
         snprintf(text,sizeof text,"%s records%s",value,connected?"":" · OFFLINE");
     } else snprintf(text,sizeof text,"%s%s",noRecords?"NO READABLE RECORDS":"WAITING",connected?"":" · OFFLINE");
     setText(records,text);
-    setText(lv_obj_get_child(modelsButton,0),yesterday?"HOME >":"MODELS >");
-    disabled(modelsButton,!yesterday && (!usable || !data->count));
-    if (view!=meter::View::Details) return;
+    hidden(modelsButton,!dayHasModels(s));
+    if (!page) return;
     snprintf(text,sizeof text,"%s MODELS",day); setText(detailTitle,text);
     snprintf(text,sizeof text,"%s%s",s->status==meter::Status::Partial?"PARTIAL SOURCE":"provider/model",stale?" · STALE":"");
     setText(detailState,text);
@@ -235,10 +245,10 @@ static void refresh() {
     setText(dayCaption,!s->cost.known?"UNPRICED":s->unpriced?"PARTIAL PRICE":"DAY TOTAL");
     for (size_t i=0;i<2;++i) {
         size_t index=(page-1)*2+i;
-        bool empty=index>=data->count;
+        bool empty=index>=s->count;
         for (auto* object : {providers[i],models[i],costs[i],rowTokens[i],rowRecords[i]}) hidden(object,empty);
         if (empty) continue;
-        const auto& row=data->rows[index];
+        const auto& row=s->rows[index];
         meter::identity(row.provider,20,value,sizeof value); snprintf(text,sizeof text,"%s/",value);
         setText(providers[i],text);
         fittedMoney(costs[i],row.cost,198,false);
@@ -254,11 +264,12 @@ static void refresh() {
         snprintf(text,sizeof text,"%s rec%s",value,!row.cost.known?" · UNPRICED":row.unpriced?" · PARTIAL":"");
         setText(rowRecords[i],text);
     }
-    snprintf(text,sizeof text,"%u pairs · by cost%s",unsigned(data->count),connected?"":" · OFFLINE");
+    snprintf(text,sizeof text,"%u pairs · by cost%s",unsigned(s->count),connected?"":" · OFFLINE");
     setText(pairCount,text);
-    snprintf(text,sizeof text,"%u/%u",unsigned(page),unsigned(meter::pages(data->count)));
+    snprintf(text,sizeof text,"%u/%u",unsigned(page),unsigned(meter::pages(s->count)));
     setText(pageCount,text);
-    disabled(prevButton,page==1); disabled(nextButton,page==meter::pages(data->count));
+    setText(lv_obj_get_child(homeButton,0),yesterday?"< BACK":"< HOME");
+    disabled(prevButton,page==1); disabled(nextButton,page==meter::pages(s->count));
 }
 void uiUpdate(const meter::Snapshot* s, uint64_t seconds, bool online) {
     snapshot=s; elapsed=seconds; connected=online; refresh();
@@ -267,14 +278,15 @@ void uiTouch(bool pressed, int x, int y) {
     if (pressed && !gesture.down && !gesture.suppressed) {
         lv_point_t point={x,y};
         pressTarget=nullptr;
-        if (view!=meter::View::Details) {
-            if (lv_obj_hit_test(modelsButton,&point)) pressTarget=modelsButton;
+        if (!page) {
+            if (!lv_obj_has_flag(modelsButton,LV_OBJ_FLAG_HIDDEN) && lv_obj_hit_test(modelsButton,&point))
+                pressTarget=modelsButton;
         } else {
             for (auto* b : {homeButton,prevButton,nextButton})
                 if (lv_obj_hit_test(b,&point)) { pressTarget=b; break; }
         }
     }
-    auto action=gesture.update(pressed,x,y,view);
+    auto action=gesture.update(pressed,x,y,currentView());
     if (action!=meter::Swipe::None) { pending=action; pressTarget=nullptr; }
 }
 void uiCancelTouch() {

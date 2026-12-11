@@ -120,12 +120,13 @@ class UsageTests(unittest.TestCase):
     def test_missing_source_is_not_empty_day(self):
         empty = self.scanner.snapshot(NOW)
         self.assertEqual(empty['totals']['cost'], 0)
-        self.assertEqual(empty['yesterday'], dict(date='2026-10-15', status='ok', issues=0, totals=empty['totals']))
+        self.assertEqual(empty['yesterday'], dict(date='2026-10-15', status='ok', issues=0,
+                                                  totals=empty['totals'], models=[]))
         missing = UsageScanner([self.root / 'missing']).snapshot(NOW)
         self.assertEqual(missing['status'], 'unavailable')
         self.assertIsNone(missing['totals']['cost'])
         self.assertEqual(missing['yesterday'], dict(date='2026-10-15', status='unavailable',
-                                                  issues=missing['issues'], totals=missing['totals']))
+                                                  issues=missing['issues'], totals=missing['totals'], models=[]))
         partial = UsageScanner([self.root, self.root / 'missing']).snapshot(NOW)
         self.assertEqual(partial['status'], 'partial')
         self.assertEqual(partial['yesterday']['status'], 'partial')
@@ -196,18 +197,38 @@ class UsageTests(unittest.TestCase):
             self.assertEqual(s['totals']['records'], 1)
             self.assertEqual([row['model'] for row in s['models']], ['today-model'])
             self.assertEqual(s['yesterday']['totals'], s['totals'])
-            self.assertEqual(set(s['yesterday']), {'date', 'status', 'issues', 'totals'})
+            self.assertEqual(set(s['yesterday']), {'date', 'status', 'issues', 'totals', 'models'})
+            self.assertEqual([row['model'] for row in s['yesterday']['models']], ['yesterday-model'])
             rolled = self.scanner.snapshot(today + 86400)
             self.assertEqual(read.call_count, 4)
             self.assertEqual(rolled['date'], '2026-10-17')
             self.assertEqual(rolled['totals']['records'], 1)
             self.assertEqual(rolled['yesterday']['date'], '2026-10-16')
             self.assertEqual(rolled['yesterday']['totals'], s['totals'])
+            self.assertEqual([row['model'] for row in rolled['yesterday']['models']], ['today-model'])
             self.assertEqual([row['model'] for row in rolled['models']], ['future-model'])
 
-    def test_yesterday_only_needs_no_model_or_identity_payload(self):
-        provider = 'private-provider-' + 'p' * 200
-        self.save('session.jsonl', *(event(str(i), timestamp=NOW - 86400, provider=provider, model=str(i) + 'm' * 200)
+    def test_yesterday_models_sorting_and_oversized_omission(self):
+        unpriced = event('u', timestamp=NOW - 86400, provider='a', model='unpriced')
+        unpriced['message']['usage'].pop('cost')
+        cheap = event('c', timestamp=NOW - 86400, provider='b', model='cheap')
+        expensive = event('e', timestamp=NOW - 86400, provider='c', model='expensive')
+        expensive['message']['usage']['cost']['total'] = 1.5
+        self.save('session.jsonl', unpriced, cheap, expensive)
+        s = self.scanner.snapshot(NOW)
+        self.assertEqual([r['model'] for r in s['yesterday']['models']], ['expensive', 'cheap', 'unpriced'])
+        self.assertIsNone(s['yesterday']['models'][2]['cost'])
+        encode_snapshot(s)
+        # Oversized yesterday identity alone (1 row, >192 UTF-8 bytes) omits yesterday.models while keeping totals.
+        long_provider = 'private-provider-' + 'p' * 200
+        self.save('session.jsonl', event('long', timestamp=NOW - 86400, provider=long_provider, model='m'))
+        s = self.scanner.snapshot(NOW)
+        self.assertEqual(s['yesterday']['totals']['records'], 1)
+        self.assertEqual(s['yesterday']['totals']['cost'], .25)
+        self.assertNotIn('models', s['yesterday'])
+        self.assertNotIn(long_provider.encode(), encode_snapshot(s))
+        # >MAX_MODELS pairs on yesterday also omit yesterday.models without dropping totals.
+        self.save('session.jsonl', *(event(str(i), timestamp=NOW - 86400, provider=long_provider, model=str(i) + 'm' * 200)
                                      for i in range(MAX_MODELS + 1)))
         s = self.scanner.snapshot(NOW)
         self.assertEqual(s['status'], 'ok')
@@ -215,9 +236,41 @@ class UsageTests(unittest.TestCase):
         self.assertTrue(all(value == 0 for value in s['totals'].values()))
         self.assertEqual(s['yesterday']['totals']['records'], MAX_MODELS + 1)
         self.assertEqual(s['yesterday']['totals']['cost'], (MAX_MODELS + 1) * .25)
+        self.assertNotIn('models', s['yesterday'])
         payload = encode_snapshot(s)
-        self.assertNotIn(provider.encode(), payload)
+        self.assertNotIn(long_provider.encode(), payload)
         self.assertLess(len(payload), 1000)
+
+    def test_combined_frame_limit_omits_yesterday_models_first(self):
+        # Each day alone fits in 64KiB (~40KiB), while both model lists together exceed it.
+        today_rows = [event(f't{i}', provider='p' * 192, model=f'{i:03}' + 'm' * 189) for i in range(95)]
+        yesterday_rows = [event(f'y{i}', timestamp=NOW - 86400, provider='q' * 192, model=f'{i:03}' + 'n' * 189)
+                          for i in range(95)]
+        self.save('session.jsonl', *today_rows, *yesterday_rows)
+        original = self.scanner.snapshot(NOW)
+        self.assertEqual(len(original['models']), 95)
+        self.assertEqual(len(original['yesterday']['models']), 95)
+        with self.assertRaises(ValueError): encode_snapshot(original)
+        with patch.object(self.scanner, 'snapshot', return_value=original):
+            trimmed, payload = collect(self.scanner)
+        self.assertEqual(trimmed['status'], 'ok')
+        self.assertEqual(len(trimmed['models']), 95)
+        self.assertEqual(trimmed['yesterday']['totals'], original['yesterday']['totals'])
+        self.assertNotIn('models', trimmed['yesterday'])
+        self.assertLessEqual(len(payload), MAX_FRAME_BYTES + 1)
+        # When both today and yesterday.models individually overflow 64KiB, today falls back to unavailable
+        # while yesterday keeps its valid summary totals with models omitted.
+        both_big = [event(f't{i}', provider='p' * 192, model=f'{i:03}' + 'm' * 189) for i in range(180)] + [
+            event(f'y{i}', timestamp=NOW - 86400, provider='q' * 192, model=f'{i:03}' + 'n' * 189) for i in range(180)]
+        self.save('session.jsonl', *both_big)
+        over = self.scanner.snapshot(NOW)
+        with patch.object(self.scanner, 'snapshot', return_value=over):
+            fallback, payload = collect(self.scanner)
+        self.assertEqual(fallback['status'], 'unavailable')
+        self.assertEqual(fallback['yesterday']['status'], 'ok')
+        self.assertEqual(fallback['yesterday']['totals'], over['yesterday']['totals'])
+        self.assertNotIn('models', fallback['yesterday'])
+        self.assertLessEqual(len(payload), MAX_FRAME_BYTES + 1)
 
     def test_yesterday_missing_price_and_partial(self):
         unpriced = event('unpriced', timestamp=NOW - 86400)
@@ -302,6 +355,7 @@ class UsageTests(unittest.TestCase):
                 self.assertEqual(s['totals']['cost'], .25)
                 self.assertEqual(s['totals']['records'], 1)
                 self.assertEqual(s['yesterday']['status'], 'unavailable')
+                self.assertEqual(s['yesterday']['models'], [])
                 self.assertGreaterEqual(s['yesterday']['issues'], 1)
                 self.assertIsNone(s['yesterday']['totals']['cost'])
                 self.assertTrue(all(v == 0 for k, v in s['yesterday']['totals'].items() if k != 'cost'))
@@ -342,15 +396,24 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(json.loads(payload), fallback)
 
     def test_yesterday_bounds_legacy_fixture_and_once(self):
+        self.save('a.jsonl', event('y', timestamp=NOW - 86400))
         s = self.scanner.snapshot(NOW)
         legacy = dict(s)
         del legacy['yesterday']
         self.assertEqual(json.loads(encode_snapshot(legacy)), legacy)
-        for field, value in [('tokens', MAX_COUNT + 1), ('tokens', True), ('cost', float(MAX_COST) + 1)]:
+        summary_only = dict(s, yesterday={k: v for k, v in s['yesterday'].items() if k != 'models'})
+        self.assertEqual(json.loads(encode_snapshot(summary_only)), summary_only)
+        for field, value in [('tokens', MAX_COUNT + 1), ('tokens', True), ('cost', True), ('cost', float(MAX_COST) + 1)]:
             with self.subTest(field=field, value=value):
                 invalid = json.loads(encode_snapshot(s))
                 invalid['yesterday']['totals'][field] = value
                 with self.assertRaises(ValueError): encode_snapshot(invalid)
+        invalid_models = json.loads(encode_snapshot(s))
+        invalid_models['yesterday']['models'] *= MAX_MODELS + 1
+        with self.assertRaises(ValueError): encode_snapshot(invalid_models)
+        invalid_id = json.loads(encode_snapshot(s))
+        invalid_id['yesterday']['models'][0]['model'] = 'm' * 193
+        with self.assertRaises(ValueError): encode_snapshot(invalid_id)
         result = subprocess.run([sys.executable, '-m', 'daemon.tokenmeter', '--once', '--pi-dir', str(self.root)],
                                 cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, check=True, timeout=10)
         once = json.loads(result.stdout)

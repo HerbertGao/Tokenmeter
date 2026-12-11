@@ -90,8 +90,15 @@ int main(int argc,char** argv) {
         return current.substr(0,current.size()-1)+",\"yesterday\":"+prior+"}";
     };
     assert(valid(withYesterday(yesterdayJson)));
-    assert(!strcmp(snapshot->yesterday.date,"2023-12-31") && snapshot->yesterday.tokens==3);
+    assert(!strcmp(snapshot->yesterday.date,"2023-12-31") && snapshot->yesterday.tokens==3 && snapshot->yesterday.count==0);
     assert(snapshot->cost.value==0.5 && snapshot->yesterday.cost.value==0.25 && snapshot->count==1);
+    const std::string yesterdayWithModels=R"({"date":"2023-12-31","status":"ok","issues":0,"totals":{"cost":0.25,"tokens":3,"input":1,"output":2,"cache_read":0,"cache_write":0,"records":2,"unpriced":1},"models":[{"provider":"b","model":"free","cost":null,"tokens":1,"records":1,"unpriced":1},{"provider":"a","model":"paid","cost":0.25,"tokens":2,"records":1,"unpriced":0}]})";
+    assert(valid(withYesterday(yesterdayWithModels)));
+    assert(snapshot->yesterday.count==2 && !strcmp(snapshot->yesterday.rows[0].model,"paid") && !snapshot->yesterday.rows[1].cost.known);
+    assert(!valid(withYesterday(replace(yesterdayWithModels,"\"tokens\":2","\"tokens\":1"))));
+    assert(!valid(withYesterday(replace(yesterdayWithModels,"\"models\":[","\"models\":null,\"x\":["))));
+    assert(!valid(withYesterday(replace(yesterdayWithModels,"\"provider\":\"b\",\"model\":\"free\"","\"provider\":\"a\",\"model\":\"paid\""))));
+    assert(!valid(withYesterday(R"({"date":"2023-12-31","status":"unavailable","issues":1,"totals":{"cost":null,"tokens":0,"input":0,"output":0,"cache_read":0,"cache_write":0,"records":0,"unpriced":0},"models":[{"provider":"a","model":"m","cost":null,"tokens":0,"records":1,"unpriced":1}]})")));
     assert(!valid(withYesterday("null")));
     assert(!valid(withYesterday(replace(yesterdayJson,"2023-12-31","2024-01-01"))));
     assert(!valid(withYesterday(replace(yesterdayJson,"2023-12-31","2023-12-30"))));
@@ -128,31 +135,33 @@ int main(int argc,char** argv) {
     assert(meter::stale(*snapshot,(1ULL<<32)/1000));
     assert(meter::oldDay(*snapshot,snapshot->dayEnd-snapshot->epoch));
     assert(meter::nextPage(127,256)==128 && meter::nextPage(128,256)==128);
-    assert(meter::prevPage(0)==0 && meter::prevPage(1)==1 && meter::prevPage(2)==1);
+    assert(meter::prevPage(0)==0 && meter::prevPage(1)==0 && meter::prevPage(2)==1);
     using meter::Swipe;
-    assert(meter::swipe(-70,5,meter::View::Today)==Swipe::Models);
-    assert(meter::swipe(70,5,meter::View::Details)==Swipe::Home);
-    assert(meter::swipe(70,0,meter::View::Today)==Swipe::Yesterday && meter::swipe(-70,0,meter::View::Details)==Swipe::None);
+    assert(meter::swipe(0,-70,meter::View::Today)==Swipe::Models);
+    assert(meter::swipe(0,-70,meter::View::Yesterday)==Swipe::Models);
+    assert(meter::swipe(0,70,meter::View::Today)==Swipe::None && meter::swipe(0,70,meter::View::Yesterday)==Swipe::None);
+    assert(meter::swipe(70,5,meter::View::Today)==Swipe::Yesterday && meter::swipe(-70,5,meter::View::Today)==Swipe::None);
+    assert(meter::swipe(-70,5,meter::View::Yesterday)==Swipe::Home && meter::swipe(70,5,meter::View::Yesterday)==Swipe::None);
     assert(meter::swipe(0,-70,meter::View::Details)==Swipe::Next && meter::swipe(0,70,meter::View::Details)==Swipe::Prev);
-    assert(meter::swipe(0,-70,meter::View::Today)==Swipe::None && meter::swipe(0,70,meter::View::Today)==Swipe::None);
+    assert(meter::swipe(70,5,meter::View::Details)==Swipe::None && meter::swipe(-70,5,meter::View::Details)==Swipe::None);
     assert(meter::swipe(20,10,meter::View::Today)==Swipe::None && meter::swipe(70,70,meter::View::Today)==Swipe::None);
     meter::TouchGesture gesture;
     assert(gesture.update(true,200,280,meter::View::Today)==Swipe::None);
-    assert(gesture.update(true,151,280,meter::View::Today)==Swipe::None);
-    assert(gesture.update(true,150,280,meter::View::Today)==Swipe::Models); // no release required
-    assert(gesture.down && !gesture.tapAllowed(150,280));
-    assert(gesture.update(true,400,280,meter::View::Details)==Swipe::None); // page changed; same stroke
-    assert(gesture.update(true,0,280,meter::View::Details)==Swipe::None);
-    assert(gesture.update(false,0,280,meter::View::Details)==Swipe::None);
-    assert(gesture.update(true,320,430,meter::View::Details)==Swipe::None); // disabled NEXT region
-    assert(gesture.update(true,420,430,meter::View::Details)==Swipe::Home);
-    assert(!gesture.tapAllowed(420,430));
-    assert(gesture.update(false,420,430,meter::View::Today)==Swipe::None);
+    assert(gesture.update(true,200,231,meter::View::Today)==Swipe::None);
+    assert(gesture.update(true,200,230,meter::View::Today)==Swipe::Models); // no release required
+    assert(gesture.down && !gesture.tapAllowed(200,230));
+    assert(gesture.update(true,200,400,meter::View::Details)==Swipe::None); // page changed; same stroke
+    assert(gesture.update(true,200,0,meter::View::Details)==Swipe::None);
+    assert(gesture.update(false,200,0,meter::View::Details)==Swipe::None);
+    assert(gesture.update(true,320,380,meter::View::Details)==Swipe::None); // disabled NEXT/button region
+    assert(gesture.update(true,320,430,meter::View::Details)==Swipe::Prev);
+    assert(!gesture.tapAllowed(320,430));
+    assert(gesture.update(false,320,430,meter::View::Today)==Swipe::None);
     meter::TouchGesture quick;
     assert(quick.update(true,400,440,meter::View::Today)==Swipe::None);
-    assert(!quick.tapAllowed(330,440)); // final point known before the release callback
-    assert(quick.update(false,330,440,meter::View::Today)==Swipe::Models);
-    assert(!quick.tapAllowed(330,440));
+    assert(!quick.tapAllowed(400,370)); // final point known before the release callback
+    assert(quick.update(false,400,370,meter::View::Today)==Swipe::Models);
+    assert(!quick.tapAllowed(400,370));
     meter::TouchGesture tap;
     assert(tap.update(true,400,440,meter::View::Today)==Swipe::None);
     assert(tap.update(true,403,442,meter::View::Today)==Swipe::None && tap.tapAllowed(403,442));
@@ -166,26 +175,24 @@ int main(int argc,char** argv) {
     meter::TouchGesture cancelled;
     assert(cancelled.update(true,200,280,meter::View::Today)==Swipe::None);
     cancelled.cancel();
-    assert(cancelled.update(true,300,280,meter::View::Today)==Swipe::None);
+    assert(cancelled.update(true,200,180,meter::View::Today)==Swipe::None);
     assert(!cancelled.tapAllowed(200,280));
-    assert(cancelled.update(false,300,280,meter::View::Today)==Swipe::None);
+    assert(cancelled.update(false,200,180,meter::View::Today)==Swipe::None);
     assert(cancelled.update(true,200,280,meter::View::Today)==Swipe::None);
-    assert(cancelled.update(true,150,280,meter::View::Today)==Swipe::Models);
+    assert(cancelled.update(true,200,230,meter::View::Today)==Swipe::Models);
     meter::TouchGesture vertical;
     assert(vertical.update(true,200,200,meter::View::Details)==Swipe::None);
     assert(vertical.update(true,200,150,meter::View::Details)==Swipe::Next);
     assert(vertical.update(true,200,0,meter::View::Details)==Swipe::None);
     assert(vertical.update(false,200,0,meter::View::Details)==Swipe::None);
-    assert(meter::swipe(70,0,meter::View::Today)==Swipe::Yesterday);
-    assert(meter::swipe(-70,0,meter::View::Yesterday)==Swipe::Home);
-    assert(meter::swipe(70,0,meter::View::Yesterday)==Swipe::None);
-    assert(meter::swipe(0,70,meter::View::Yesterday)==Swipe::None);
-    assert(meter::swipe(0,-70,meter::View::Yesterday)==Swipe::None);
     meter::TouchGesture yesterdayGesture;
     assert(yesterdayGesture.update(true,100,280,meter::View::Today)==Swipe::None);
     assert(yesterdayGesture.update(true,150,280,meter::View::Today)==Swipe::Yesterday);
     assert(yesterdayGesture.update(true,300,280,meter::View::Yesterday)==Swipe::None);
     assert(yesterdayGesture.update(false,300,280,meter::View::Yesterday)==Swipe::None);
+    assert(yesterdayGesture.update(true,200,280,meter::View::Yesterday)==Swipe::None);
+    assert(yesterdayGesture.update(true,200,230,meter::View::Yesterday)==Swipe::Models);
+    assert(yesterdayGesture.update(false,200,230,meter::View::Details)==Swipe::None);
     assert(yesterdayGesture.update(true,400,440,meter::View::Yesterday)==Swipe::None);
     assert(yesterdayGesture.update(true,350,440,meter::View::Yesterday)==Swipe::Home);
     meter::Orientation orientation;

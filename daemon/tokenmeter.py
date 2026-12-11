@@ -21,19 +21,34 @@ LOG = logging.getLogger('tokenmeter')
 def collect(scanner: UsageScanner) -> tuple[dict, bytes]:
     snapshot = scanner.snapshot()
     try:
-        payload = encode_snapshot(snapshot)
+        return snapshot, encode_snapshot(snapshot)
     except ValueError as error:
+        yesterday = snapshot.get('yesterday')
+        yesterday_summary = ({k: v for k, v in yesterday.items() if k != 'models'}
+                             if isinstance(yesterday, dict) and 'models' in yesterday else None)
+        if yesterday_summary is not None:
+            trimmed = dict(snapshot, yesterday=yesterday_summary)
+            try:
+                payload = encode_snapshot(trimmed)
+            except ValueError:
+                pass
+            else:
+                LOG.warning('%s; omitting yesterday models to fit device limit', error)
+                return trimmed, payload
         LOG.error('%s; sending unavailable, not truncated data', error)
-        fallback = unavailable_snapshot(snapshot['epoch'], issues=max(1, snapshot['issues']))
+        base = unavailable_snapshot(snapshot['epoch'], issues=max(1, snapshot['issues']))
+        candidates = []
         if 'yesterday' in snapshot:
-            fallback['yesterday'] = snapshot['yesterday']
-        try:
-            payload = encode_snapshot(fallback)
-        except ValueError:
-            fallback = unavailable_snapshot(snapshot['epoch'], issues=max(1, snapshot['issues']))
-            payload = encode_snapshot(fallback)
-        snapshot = fallback
-    return snapshot, payload
+            candidates.append(dict(base, yesterday=snapshot['yesterday']))
+            if yesterday_summary is not None:
+                candidates.append(dict(base, yesterday=yesterday_summary))
+        candidates.append(base)
+        for fallback in candidates:
+            try:
+                return fallback, encode_snapshot(fallback)
+            except ValueError:
+                continue
+        raise AssertionError('unreachable')
 
 
 async def write_snapshot(client, payload: bytes, acknowledgements: asyncio.Queue) -> None:

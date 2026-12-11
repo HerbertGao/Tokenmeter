@@ -38,12 +38,14 @@ def unavailable_snapshot(now: float | None = None, issues: int = 1) -> dict:
     yesterday = (datetime.fromtimestamp(now).date() - timedelta(days=1)).isoformat()
     return dict(v=1, date=date, epoch=int(now), day_end=int(end), utc_offset=offset,
                 status='unavailable', issues=issues, totals=empty_totals(None), models=[],
-                yesterday=dict(date=yesterday, status='unavailable', issues=issues, totals=empty_totals(None)))
+                yesterday=dict(date=yesterday, status='unavailable', issues=issues,
+                               totals=empty_totals(None), models=[]))
 
 
 def _check_bounds(values: dict) -> None:
     cost = values['cost']
-    if cost is not None and (not math.isfinite(cost) or not 0 <= cost <= MAX_COST):
+    if cost is not None and (isinstance(cost, bool) or not isinstance(cost, (int, float, Decimal))
+                             or not math.isfinite(cost) or not 0 <= cost <= MAX_COST):
         raise ValueError('cost exceeds device limit')
     for key, value in values.items():
         if key not in ('provider', 'model', 'cost'):
@@ -51,19 +53,34 @@ def _check_bounds(values: dict) -> None:
                 raise ValueError('count exceeds device limit')
 
 
-def encode_snapshot(snapshot: dict) -> bytes:
-    """Validate device bounds; never silently omit identities or rows."""
-    rows = snapshot['models']
+def _check_rows(rows: list[dict]) -> None:
     if len(rows) > MAX_MODELS:
         raise ValueError('too many provider/model pairs')
     for row in rows:
         for key in ('provider', 'model'):
             if len(row[key].encode('utf-8')) > MAX_ID_BYTES:
                 raise ValueError('provider/model identity exceeds device limit')
-    for values in [snapshot['totals'], *rows]:
-        _check_bounds(values)
+        _check_bounds(row)
+
+
+def _finalize_rows(groups: dict[tuple[str, str], dict]) -> list[dict]:
+    rows = list(groups.values())
+    rows.sort(key=lambda r: (r['cost'] is None, -(r['cost'] or Decimal(0)), r['provider'], r['model']))
+    for row in rows:
+        if row['cost'] is not None:
+            row['cost'] = float(row['cost'])
+    return rows
+
+
+def encode_snapshot(snapshot: dict) -> bytes:
+    """Validate device bounds; never silently omit identities or rows."""
+    _check_bounds(snapshot['totals'])
+    _check_rows(snapshot['models'])
     if 'yesterday' in snapshot:
-        _check_bounds(snapshot['yesterday']['totals'])
+        yesterday = snapshot['yesterday']
+        _check_bounds(yesterday['totals'])
+        if 'models' in yesterday:
+            _check_rows(yesterday['models'])
     raw = json.dumps(snapshot, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
     if len(raw) > MAX_FRAME_BYTES:
         raise ValueError('snapshot exceeds device frame limit')
@@ -288,19 +305,25 @@ class UsageScanner:
         if readable_roots == 0 and readable_files == 0 or paths and readable_files == 0:
             return unavailable_snapshot(now, max(1, issues))
         groups: dict[tuple[str, str], dict] = {}
+        yesterday_groups: dict[tuple[str, str], dict] = {}
         totals = _aggregate((r for r in unique.values() if r.timestamp >= start), issues, groups)
-        yesterday_totals = _aggregate((r for r in unique.values() if r.timestamp < start), issues)
+        yesterday_totals = _aggregate((r for r in unique.values() if r.timestamp < start), issues, yesterday_groups)
+        yesterday_rows = _finalize_rows(yesterday_groups)
         yesterday_summary = dict(date=yesterday.isoformat(), status='partial' if issues else 'ok',
                                  issues=issues, totals=yesterday_totals)
         try:
             _check_bounds(yesterday_totals)
         except ValueError:
-            yesterday_summary.update(status='unavailable', issues=max(1, issues), totals=empty_totals(None))
-        rows = list(groups.values())
-        rows.sort(key=lambda r: (r['cost'] is None, -(r['cost'] or Decimal(0)), r['provider'], r['model']))
-        for row in rows:
-            if row['cost'] is not None:
-                row['cost'] = float(row['cost'])
+            yesterday_summary.update(status='unavailable', issues=max(1, issues),
+                                     totals=empty_totals(None), models=[])
+        else:
+            try:
+                _check_rows(yesterday_rows)
+            except ValueError:
+                pass  # Keep valid yesterday summary; omit model list rather than truncating rows.
+            else:
+                yesterday_summary['models'] = yesterday_rows
+        rows = _finalize_rows(groups)
         return dict(v=1, date=date, epoch=int(now), day_end=int(end), utc_offset=offset,
                     status='partial' if issues else 'ok', issues=issues, totals=totals, models=rows,
                     yesterday=yesterday_summary)

@@ -5,7 +5,7 @@
 来源：`firmware/src/ui.cpp`、`firmware/src/core.cpp` 和 `firmware/src/fonts/font_{16,20,24,32,48,96}.c`。使用原有 `firmware/include/lv_conf.h`、LVGL 9.2.2，原生编译后调用实际 UI API 和滑动手势，捕获 RGB565 flush 帧缓冲再转换为 PNG，并非另行绘制 UI。
 
 - [home.png](home.png)：今日首页，480 × 480。
-- [yesterday.png](yesterday.png)：上一日汇总，480 × 480；同布局、`HOME >`回今日，无昨日模型明细。
+- [yesterday.png](yesterday.png)：上一日汇总，480 × 480；同布局，支持上滑或点 `MODELS ^` 查看昨日模型明细。
 - [models-1.png](models-1.png)、[models-2.png](models-2.png)：模型明细两页，各 480 × 480；同名模型跨 provider 不合并。
 - [overview.png](overview.png)：四页无缩放 2×2 拼图，976 × 976，深灰间隙各16像素；上排为昨日／今日汇总，下排为今日模型明细1／2页。
 
